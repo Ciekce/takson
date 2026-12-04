@@ -156,6 +156,7 @@ impl TeiHandler {
                 "go" => self.handle_go(args, start_time),
                 "stop" => self.handle_stop(),
                 "move" => self.handle_move(args),
+                "wait" => self.handle_wait(),
                 "d" => self.handle_d(),
                 "eval" => self.handle_eval(),
                 "raweval" => self.handle_raweval(),
@@ -218,6 +219,11 @@ impl TeiHandler {
     }
 
     fn handle_teinewgame(&mut self, args: &[&str]) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'teinewgame')");
+            return;
+        }
+
         if args.is_empty() {
             println!("info string Missing size, assuming 6x6");
         } else {
@@ -239,6 +245,11 @@ impl TeiHandler {
     }
 
     fn handle_setoption(&mut self, args: &[&str]) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'setoption')");
+            return;
+        }
+
         if args.len() < 2 || args[0] != "name" {
             eprintln!("Warning: Malformed setoption");
             return;
@@ -376,6 +387,11 @@ impl TeiHandler {
     }
 
     fn handle_position(&mut self, args: &[&str]) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'position')");
+            return;
+        }
+
         if args.is_empty() {
             eprintln!("Warning: Missing position type");
             return;
@@ -442,6 +458,11 @@ impl TeiHandler {
     }
 
     fn handle_go(&mut self, args: &[&str], start_time: Instant) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'go')");
+            return;
+        }
+
         let mut limits = Limits::new(start_time);
         let mut max_depth: Option<i32> = None;
 
@@ -641,6 +662,10 @@ impl TeiHandler {
         }
     }
 
+    fn handle_wait(&mut self) {
+        self.searcher.wait();
+    }
+
     fn handle_d(&self) {
         println!("TPS: {}", self.pos.tps());
         println!("Key: {:016x}", self.pos.key());
@@ -708,6 +733,11 @@ impl TeiHandler {
     }
 
     fn handle_bench(&mut self, depth: Option<&str>) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'bench')");
+            return;
+        }
+
         let depth = match depth {
             Some(depth) => match depth.parse::<i32>() {
                 Ok(depth) => depth.clamp(1, search::MAX_DEPTH),
