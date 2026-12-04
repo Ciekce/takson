@@ -286,7 +286,7 @@ impl TeiHandler {
                         if half_komi != self.half_komi {
                             self.half_komi = half_komi;
                             self.pos.set_half_komi(half_komi);
-                            //self.searcher.reset();
+                            self.searcher.reset();
                         }
                     } else {
                         eprintln!("Warning: Unsupported komi value");
@@ -338,13 +338,17 @@ impl TeiHandler {
                 }
             }
             "doubleblackstack" => {
-                if let Ok(double_black_stack) = value.parse::<bool>() {
-                    DOUBLE_BLACK_STACK.store(double_black_stack, Ordering::Relaxed);
+                if let Ok(enabled) = value.parse::<bool>()
+                    && DOUBLE_BLACK_STACK.swap(enabled, Ordering::Relaxed) != enabled
+                {
+                    self.searcher.reset();
                 }
             }
             "noedge" => {
-                if let Ok(no_edge) = value.parse::<bool>() {
-                    NO_EDGE.store(no_edge, Ordering::Relaxed);
+                if let Ok(enabled) = value.parse::<bool>()
+                    && NO_EDGE.swap(enabled, Ordering::Relaxed) != enabled
+                {
+                    self.searcher.reset();
                 }
             }
             "valuepolicy" => {

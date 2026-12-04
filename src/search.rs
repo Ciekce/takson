@@ -4,6 +4,7 @@ use crate::movegen::MoveList;
 use crate::position::{FlatCountOutcome, Position};
 use crate::search::node::{NodeIndex, NodeUpdateContext};
 use crate::search::tree::Tree;
+use crate::search::ttable::TranspositionTable;
 use crate::takmove::Move;
 use crate::tei::{TeiOptions, wdl_to_mu};
 use arrayvec::ArrayVec;
@@ -13,6 +14,7 @@ use std::time::Instant;
 mod history;
 mod node;
 mod tree;
+mod ttable;
 
 pub const MAX_DEPTH: i32 = 255;
 
@@ -25,6 +27,12 @@ pub const MAX_TREE_SIZE_MIB: usize = 65536;
 
 type PvList = ArrayVec<Move, { MAX_DEPTH as usize }>;
 
+fn split_search_size(size_mib: usize) -> (usize, usize) {
+    let bytes = size_mib * 1024 * 1024;
+    let tt_bytes = bytes / 25;
+    (bytes - tt_bytes, tt_bytes)
+}
+
 #[derive(Clone, Debug, Default)]
 struct RootMove {
     pv: PvList,
@@ -36,6 +44,7 @@ struct RootMove {
 pub struct Searcher {
     options: TeiOptions,
     tree: Tree,
+    tt: TranspositionTable,
     root_pos: Position,
     pos: Position,
     key_history: Vec<u64>,
@@ -47,9 +56,11 @@ pub struct Searcher {
 impl Searcher {
     #[must_use]
     pub fn new(tree_size_mib: usize) -> Self {
+        let (tree_bytes, tt_bytes) = split_search_size(tree_size_mib);
         Self {
             options: Default::default(),
-            tree: Tree::new(tree_size_mib),
+            tree: Tree::new(tree_bytes),
+            tt: TranspositionTable::new(tt_bytes),
             root_pos: Position::startpos(),
             pos: Position::startpos(),
             key_history: Vec::with_capacity(1024),
@@ -60,7 +71,9 @@ impl Searcher {
     }
 
     pub fn set_tree_size(&mut self, size_mib: usize) {
-        self.tree.set_size(size_mib);
+        let (tree_bytes, tt_bytes) = split_search_size(size_mib);
+        self.tt.resize(tt_bytes);
+        self.tree.set_size(tree_bytes);
     }
 
     #[must_use]
@@ -162,6 +175,7 @@ impl Searcher {
     pub fn reset(&mut self) {
         self.tree.reset();
         self.tree.clear_history();
+        self.tt.clear();
     }
 
     fn check_limits(&self, limits: &Limits) -> bool {
@@ -493,9 +507,15 @@ impl Searcher {
             node.set_state(state);
         }
 
-        node.state
-            .and_then(GameState::u_d)
-            .unwrap_or_else(|| eval_value_qd(&self.pos))
+        if let Some(result) = node.state.and_then(GameState::u_d) {
+            return result;
+        }
+        if self.pos.ply() >= 2
+            && let Some(result) = self.tt.probe(self.pos.key())
+        {
+            return result;
+        }
+        eval_value_qd(&self.pos)
     }
 
     fn backprop(&mut self, u: f32, d: f32) {
@@ -506,6 +526,8 @@ impl Searcher {
 
         let mut bonus = history::bonus(u);
         let mut stm = self.pos.stm();
+        let mut key = self.pos.key();
+        let mut ply = self.pos.ply();
 
         while let Some(node_idx) = self.selection.pop() {
             assert_eq!(node_idx.half(), self.tree.active_half());
@@ -522,6 +544,12 @@ impl Searcher {
             if node_idx.is_root() {
                 break;
             }
+
+            if ply >= 2 && !node.is_terminal() {
+                self.tt.store(key, node);
+            }
+            key = self.key_history.pop().unwrap();
+            ply -= 1;
 
             ctx.flip();
             child_state = node.state.unwrap();
