@@ -325,8 +325,13 @@ impl Searcher {
 
             let mut node = self.tree.root();
             loop {
+                let total_visits = node
+                    .children()
+                    .map(|idx| self.tree.node(idx).visits as usize)
+                    .sum::<usize>();
+
                 let mut best_child_idx = self.tree.root_idx();
-                let mut best_child_q = f32::NEG_INFINITY;
+                let mut best_child_score = f32::NEG_INFINITY;
 
                 for child_idx in node.children() {
                     let child = self.tree.node(child_idx);
@@ -335,15 +340,19 @@ impl Searcher {
                         continue;
                     }
 
-                    let q = match child.state {
+                    let score = match child.state {
                         Some(GameState::Win(plies)) => -1000.0 + plies as f32,
                         Some(GameState::Loss(plies)) => 1000.0 - plies as f32,
-                        _ => 1.0 - child.q(),
+                        _ => {
+                            let q = 1.0 - child.q();
+                            let visit_proportion = (child.visits as f64 / total_visits as f64) as f32;
+                            q + visit_proportion * 0.2
+                        }
                     };
 
-                    if q > best_child_q {
+                    if score > best_child_score {
                         best_child_idx = child_idx;
-                        best_child_q = q;
+                        best_child_score = score;
                     }
                 }
 
