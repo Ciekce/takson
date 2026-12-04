@@ -619,7 +619,7 @@ impl TeiHandler {
     }
 
     fn handle_stop(&mut self) {
-        //self.searcher.stop();
+        self.searcher.stop();
     }
 
     fn handle_move(&mut self, args: &[&str]) {
@@ -739,6 +739,7 @@ impl TeiHandler {
             let limits = Limits::new(start_time);
 
             searcher.start_search(&pos, &[], start_time, limits, depth, &[], &exclude, &options);
+            searcher.wait();
 
             total_time += start_time.elapsed().as_secs_f64();
             total_nodes += searcher.total_nodes();
