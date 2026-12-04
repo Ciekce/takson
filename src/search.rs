@@ -31,6 +31,7 @@ struct RootMove {
     state: Option<GameState>,
     score: f32,
     d: f32,
+    mu: f32,
 }
 
 pub struct Searcher {
@@ -271,7 +272,7 @@ impl Searcher {
             let d = root_move.d;
             let w = (score - d / 2.0).max(0.0);
 
-            let mu = (wdl_to_mu(w, d, 1.0 - w - d) * 100.0).round() as i32;
+            let mu = (root_move.mu * 100.0).round() as i32;
 
             let mut w = (1000.0 * w).round() as i32;
             let mut d = (1000.0 * d).round() as i32;
@@ -326,7 +327,7 @@ impl Searcher {
             let mut node = self.tree.root();
             loop {
                 let mut best_child_idx = self.tree.root_idx();
-                let mut best_child_q = f32::NEG_INFINITY;
+                let mut best_child_mu = f32::NEG_INFINITY;
 
                 for child_idx in node.children() {
                     let child = self.tree.node(child_idx);
@@ -335,15 +336,19 @@ impl Searcher {
                         continue;
                     }
 
-                    let q = match child.state {
+                    let mu = match child.state {
                         Some(GameState::Win(plies)) => -1000.0 + plies as f32,
                         Some(GameState::Loss(plies)) => 1000.0 - plies as f32,
-                        _ => 1.0 - child.q(),
+                        _ => {
+                            let d = child.d();
+                            let w = ((1.0 - child.q()) - d / 2.0).max(0.0);
+                            wdl_to_mu(w, d, 1.0 - w - d)
+                        }
                     };
 
-                    if q > best_child_q {
+                    if mu > best_child_mu {
                         best_child_idx = child_idx;
-                        best_child_q = q;
+                        best_child_mu = mu;
                     }
                 }
 
@@ -357,6 +362,7 @@ impl Searcher {
                     root_move.state = best_child.state;
                     root_move.score = 1.0 - best_child.q();
                     root_move.d = best_child.d();
+                    root_move.mu = best_child_mu;
                 }
 
                 if root_move.pv.try_push(best_child.mv.unwrap()).is_err() {
