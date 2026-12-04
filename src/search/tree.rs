@@ -49,8 +49,8 @@ impl<T> IndexMut<TreeHalf> for [T; 2] {
 }
 
 #[must_use]
-fn calc_node_count(mib: usize) -> usize {
-    mib * 1024 * 1024 / size_of::<Node>()
+fn allocate_halves(size_bytes: usize) -> [Vec<Node>; 2] {
+    std::array::from_fn(|_| Vec::with_capacity(size_bytes / 2 / size_of::<Node>()))
 }
 
 pub struct Tree {
@@ -64,11 +64,10 @@ pub struct Tree {
 
 impl Tree {
     #[must_use]
-    pub fn new(size_mib: usize) -> Self {
-        let size = calc_node_count(size_mib) / 2;
+    pub fn new(size_bytes: usize) -> Self {
         Self {
             active_half: TreeHalf::A,
-            tree: [Vec::with_capacity(size), Vec::with_capacity(size)],
+            tree: allocate_halves(size_bytes),
             root_pos: Position::startpos(),
             value_policy: false,
             reused_tree: false,
@@ -76,17 +75,9 @@ impl Tree {
         }
     }
 
-    pub fn set_size(&mut self, size_mib: usize) {
-        for half in self.tree.iter_mut() {
-            half.clear();
-            half.shrink_to_fit();
-        }
-
-        let size = calc_node_count(size_mib) / 2;
-
-        for half in self.tree.iter_mut() {
-            *half = Vec::with_capacity(size);
-        }
+    pub fn set_size(&mut self, size_bytes: usize) {
+        self.tree = Default::default();
+        self.tree = allocate_halves(size_bytes);
     }
 
     pub fn reset(&mut self) {
