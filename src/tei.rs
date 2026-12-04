@@ -2,7 +2,7 @@ use crate::core::Color;
 use crate::eval::policy::PolicyContext;
 use crate::eval::value::eval_value_wdl;
 use crate::limit::{Limits, MAX_MOVE_OVERHEAD_MS};
-use crate::movegen::{MoveList, generate_moves};
+use crate::movegen::{DEFAULT_NO_EDGE, MoveList, NO_EDGE, generate_moves};
 use crate::perft::{perft, split_perft};
 use crate::position::*;
 use crate::search;
@@ -200,7 +200,11 @@ impl TeiHandler {
             "option name MoveOverhead type spin default {} min 0 max {}",
             default_options.move_overhead_ms, MAX_MOVE_OVERHEAD_MS
         );
-        println!("option name DoubleBlackStack type check default false");
+        println!(
+            "option name DoubleBlackStack type check default {}",
+            DEFAULT_DOUBLE_BLACK_STACK
+        );
+        println!("option name NoEdge type check default {}", DEFAULT_NO_EDGE);
         println!(
             "option name ValuePolicy type check default {}",
             default_options.value_policy
@@ -336,6 +340,11 @@ impl TeiHandler {
             "doubleblackstack" => {
                 if let Ok(double_black_stack) = value.parse::<bool>() {
                     DOUBLE_BLACK_STACK.store(double_black_stack, Ordering::Relaxed);
+                }
+            }
+            "noedge" => {
+                if let Ok(no_edge) = value.parse::<bool>() {
+                    NO_EDGE.store(no_edge, Ordering::Relaxed);
                 }
             }
             "valuepolicy" => {
