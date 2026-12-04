@@ -11,6 +11,7 @@ use crate::tei::{TeiOptions, wdl_to_mu};
 use crate::util::command_channel::{Receiver, Sender, channel};
 use arrayvec::ArrayVec;
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -309,6 +310,8 @@ impl SearchThread {
         let mut pvs = Vec::new();
         self.gather_pvs(&mut pvs);
 
+        let mut out = std::io::stdout().lock();
+
         let time = start_time.elapsed().as_secs_f64();
         let hashfull = self.tree.filled_permille();
 
@@ -343,19 +346,19 @@ impl SearchThread {
                 _ => format!("cp {}", mu),
             };
 
-            print!(
+            write!(out,
                 "info{multipv} depth {depth} seldepth {seldepth} time {} nodes {} nps {} score {score} wdl {w} {d} {l} hashfull {} pv",
                 (time * 1000.0) as usize,
                 iters,
                 (iters as f64 / time) as usize,
                 hashfull
-            );
+            ).unwrap();
 
             for &mv in root_move.pv.iter() {
-                print!(" {}", mv);
+                write!(out, " {}", mv).unwrap();
             }
 
-            println!();
+            writeln!(out).unwrap();
         }
 
         pvs
