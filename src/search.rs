@@ -111,7 +111,7 @@ impl SearchThread {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn start_search(&mut self, shared: &SharedContext, ctx: &SearchContext) {
+    pub fn start_search(&mut self, shared: Arc<SharedContext>, ctx: &SearchContext) {
         const MAX_REPORT_INTERVAL: usize = 32768;
 
         let counter = shared.get_counter();
@@ -171,7 +171,7 @@ impl SearchThread {
                 break;
             }
 
-            if average_depth >= ctx.max_depth || shared.has_stopped() || self.check_stop(shared) {
+            if average_depth >= ctx.max_depth || shared.has_stopped() || self.check_stop(&shared) {
                 break;
             }
 
@@ -190,7 +190,7 @@ impl SearchThread {
         }
 
         counter.unregister_and_wait();
-        counter.complete_search(|| {
+        counter.complete_search(move || {
             if !shared.options.silent {
                 self.final_report(shared.start_time, self.iters, average_depth, depth_max);
             }
@@ -870,7 +870,7 @@ impl Searcher {
         loop {
             match receiver.recv(|cmd| cmd.clone()) {
                 ThreadCommand::Ping => {}
-                ThreadCommand::StartSearch(shared, ctx) => thread.start_search(&*shared, &ctx),
+                ThreadCommand::StartSearch(shared, ctx) => thread.start_search(shared, &ctx),
                 ThreadCommand::SetTreeSize(size_mib) => thread.set_tree_size(size_mib),
                 ThreadCommand::Clear => thread.reset(),
                 ThreadCommand::Quit => break,
