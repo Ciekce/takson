@@ -954,42 +954,6 @@ impl Searcher {
         self.tree_size_mib = size_mib;
         self.sender.send(ThreadCommand::SetTreeSize(size_mib));
     }
-
-    /*
-    pub fn set_threads(&mut self, count: u32) {
-        self.kill_threads();
-
-        self.modify_shared_ctx(|ctx| {
-            ctx.set_threads(count);
-        });
-
-        self.threads.reserve(count as usize);
-
-        let tree_size_mib = self.tree_size_mib;
-
-        let (sender, mut receiver) = channel(count);
-
-        for id in 0..count {
-            let thread = thread::spawn({
-                let receiver = receiver.next().unwrap();
-                move || {
-                    if std::panic::catch_unwind(move || {
-                        Self::run_thread(tree_size_mib, receiver);
-                    })
-                        .is_err()
-                    {
-                        std::process::exit(-1);
-                    }
-                }
-            });
-            self.threads.push(thread);
-        }
-
-        self.sender = sender;
-
-        self.sender.send(ThreadCommand::Ping);
-    }
-     */
 }
 
 impl Drop for Searcher {
