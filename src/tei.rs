@@ -161,6 +161,7 @@ impl TeiHandler {
                 "eval" => self.handle_eval(),
                 "raweval" => self.handle_raweval(),
                 "policy" => self.handle_policy(),
+                "bench" => self.handle_bench(args.first().copied()),
                 "perft" => self.handle_perft(args),
                 "splitperft" => self.handle_splitperft(args),
                 "quit" => break,
