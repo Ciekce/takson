@@ -32,8 +32,6 @@ pub struct NodeCounter {
     counters: Box<[CounterShard]>,
 }
 
-unsafe impl Sync for NodeCounter {}
-
 impl NodeCounter {
     #[must_use]
     pub fn new(count: usize) -> Self {
