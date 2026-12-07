@@ -1,14 +1,21 @@
 use crate::eval::value::eval_value_qd;
 use crate::limit::{Limits, SOFT_CHECK_INTERVAL};
-use crate::movegen::MoveList;
+use crate::movegen::{MoveList, generate_moves};
+use crate::node_counter::NodeCounter;
 use crate::position::{FlatCountOutcome, Position};
 use crate::search::node::{NodeIndex, NodeUpdateContext};
 use crate::search::tree::Tree;
 use crate::search::ttable::TranspositionTable;
 use crate::takmove::Move;
 use crate::tei::{TeiOptions, wdl_to_mu};
+use crate::util::command_channel::{Receiver, Sender, channel};
 use arrayvec::ArrayVec;
 use std::collections::HashSet;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 mod history;
@@ -27,6 +34,33 @@ pub const MAX_TREE_SIZE_MIB: usize = 65536;
 
 type PvList = ArrayVec<Move, { MAX_DEPTH as usize }>;
 
+#[derive(Clone, Debug)]
+pub struct SearchContext {
+    max_depth: i32,
+    multipv: usize,
+    root_pos: Position,
+    root_moves: Arc<MoveList>,
+    key_history: Arc<Vec<u64>>,
+}
+
+impl SearchContext {
+    fn new(
+        max_depth: i32,
+        multipv: usize,
+        root_pos: Position,
+        root_moves: Arc<MoveList>,
+        key_history: Arc<Vec<u64>>,
+    ) -> Self {
+        Self {
+            max_depth,
+            multipv,
+            root_pos,
+            root_moves,
+            key_history,
+        }
+    }
+}
+
 fn split_search_size(size_mib: usize) -> (usize, usize) {
     let bytes = size_mib * 1024 * 1024;
     let tt_bytes = bytes / 25;
@@ -41,7 +75,7 @@ struct RootMove {
     d: f32,
 }
 
-pub struct Searcher {
+struct SearchThread {
     options: TeiOptions,
     tree: Tree,
     tt: TranspositionTable,
@@ -53,7 +87,7 @@ pub struct Searcher {
     selection: Vec<NodeIndex>,
 }
 
-impl Searcher {
+impl SearchThread {
     #[must_use]
     pub fn new(tree_size_mib: usize) -> Self {
         let (tree_bytes, tt_bytes) = split_search_size(tree_size_mib);
@@ -76,35 +110,22 @@ impl Searcher {
         self.tree.set_size(tree_bytes);
     }
 
-    #[must_use]
-    pub fn total_nodes(&self) -> usize {
-        self.iters
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn start_search(
-        &mut self,
-        root_pos: &Position,
-        new_key_history: &[u64],
-        start_time: Instant,
-        limits: Limits,
-        max_depth: i32,
-        moves_to_search: &[Move],
-        moves_to_exclude: &HashSet<Move>,
-        options: &TeiOptions,
-    ) {
+    pub fn start_search(&mut self, shared: Arc<SharedContext>, ctx: &SearchContext) {
         const MAX_REPORT_INTERVAL: usize = 32768;
 
-        self.root_pos = *root_pos;
-        self.root_key_history_len = new_key_history.len();
+        let counter = shared.get_counter();
 
-        self.options = *options;
+        self.root_pos = ctx.root_pos;
+        self.root_key_history_len = ctx.key_history.len();
+
+        self.options = shared.options;
 
         self.key_history.clear();
-        self.key_history.reserve(new_key_history.len() + MAX_DEPTH as usize);
-        self.key_history.extend_from_slice(new_key_history);
+        self.key_history.reserve(ctx.key_history.len() + MAX_DEPTH as usize);
+        self.key_history.extend_from_slice(&ctx.key_history);
 
-        self.tree.init(options, root_pos, moves_to_search, moves_to_exclude);
+        self.tree.init(&shared.options, &ctx.root_pos, &ctx.root_moves);
 
         self.iters = 0;
 
@@ -131,6 +152,7 @@ impl Searcher {
             self.backprop(u, d);
 
             self.iters += 1;
+            shared.nodes.increment(0);
 
             depth_total += selection_depth;
             depth_max = depth_max.max(selection_depth as i32);
@@ -149,15 +171,15 @@ impl Searcher {
                 break;
             }
 
-            if average_depth >= max_depth || self.check_limits(&limits) {
+            if average_depth >= ctx.max_depth || shared.has_stopped() || self.check_stop(&shared) {
                 break;
             }
 
-            if !options.silent
-                && !options.minimal
+            if !self.options.silent
+                && !self.options.minimal
                 && (should_report_depth || (iter_idx - last_report_iter).is_multiple_of(MAX_REPORT_INTERVAL))
             {
-                self.report(start_time, self.iters, average_depth, depth_max);
+                self.report(shared.start_time, self.iters, average_depth, depth_max);
                 last_report_iter = iter_idx;
             }
         }
@@ -167,9 +189,12 @@ impl Searcher {
             self.selection.reserve(MAX_DEPTH as usize);
         }
 
-        if !options.silent {
-            self.final_report(start_time, self.iters, average_depth, depth_max);
-        }
+        counter.unregister_and_wait();
+        counter.complete_search(move || {
+            if !shared.options.silent {
+                self.final_report(shared.start_time, self.iters, average_depth, depth_max);
+            }
+        });
     }
 
     pub fn reset(&mut self) {
@@ -178,7 +203,7 @@ impl Searcher {
         self.tt.clear();
     }
 
-    fn check_limits(&self, limits: &Limits) -> bool {
+    fn check_stop(&self, shared: &SharedContext) -> bool {
         if self.iters.is_multiple_of(SOFT_CHECK_INTERVAL) {
             let mut highest_score = f32::NEG_INFINITY;
             let mut second_highest_score = f32::NEG_INFINITY;
@@ -200,7 +225,7 @@ impl Searcher {
                 }
             }
 
-            if limits.should_stop_soft(
+            if shared.check_stop_soft(
                 self.iters,
                 best_child_visits,
                 total_visits,
@@ -208,7 +233,7 @@ impl Searcher {
             ) {
                 return true;
             }
-        } else if limits.should_stop_hard(self.iters) {
+        } else if shared.check_stop_hard(self.iters) {
             return true;
         }
 
@@ -285,6 +310,8 @@ impl Searcher {
         let mut pvs = Vec::new();
         self.gather_pvs(&mut pvs);
 
+        let mut out = std::io::stdout().lock();
+
         let time = start_time.elapsed().as_secs_f64();
         let hashfull = self.tree.filled_permille();
 
@@ -319,19 +346,19 @@ impl Searcher {
                 _ => format!("cp {}", mu),
             };
 
-            print!(
+            write!(out,
                 "info{multipv} depth {depth} seldepth {seldepth} time {} nodes {} nps {} score {score} wdl {w} {d} {l} hashfull {} pv",
                 (time * 1000.0) as usize,
                 iters,
                 (iters as f64 / time) as usize,
                 hashfull
-            );
+            ).unwrap();
 
             for &mv in root_move.pv.iter() {
-                print!(" {}", mv);
+                write!(out, " {}", mv).unwrap();
             }
 
-            println!();
+            writeln!(out).unwrap();
         }
 
         pvs
@@ -647,4 +674,322 @@ fn check_game_state(key_history: &[u64], pos: &Position, prev_move: Move) -> Gam
     }
 
     GameState::Ongoing
+}
+
+pub struct SearcherCount {
+    count: AtomicU32,
+    completion: Mutex<()>,
+}
+
+impl SearcherCount {
+    fn new() -> Self {
+        Self {
+            count: AtomicU32::new(0),
+            completion: Mutex::new(()),
+        }
+    }
+
+    fn start(&self, threads: u32) {
+        self.count.store(threads + 1, Ordering::Release);
+    }
+
+    pub fn unregister_thread(&self) {
+        let remaining = self.count.fetch_sub(1, Ordering::AcqRel);
+        if remaining == 2 {
+            atomic_wait::wake_all(&self.count);
+        }
+    }
+
+    pub fn unregister_and_wait(&self) {
+        let remaining = self.count.fetch_sub(1, Ordering::AcqRel);
+        if remaining > 2 {
+            self.wait_for(1);
+        }
+    }
+
+    pub fn complete_search(&self, report: impl FnOnce()) {
+        let _completion = self.completion.lock().unwrap();
+        report();
+        let count = self.count.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(count, 1);
+        atomic_wait::wake_all(&self.count);
+    }
+
+    pub fn wait(&self) {
+        self.wait_for(0);
+    }
+
+    fn wait_for(&self, target: u32) {
+        let mut count = self.count.load(Ordering::Acquire);
+        while count > target {
+            atomic_wait::wait(&self.count, count);
+            count = self.count.load(Ordering::Acquire);
+        }
+    }
+}
+
+pub struct SharedContext {
+    pub options: TeiOptions,
+    start_time: Instant,
+    limits: Limits,
+    stopped: AtomicBool,
+    counter: Arc<SearcherCount>,
+    nodes: NodeCounter,
+}
+
+impl SharedContext {
+    pub fn new() -> Self {
+        let time = Instant::now();
+        Self {
+            options: Default::default(),
+            start_time: time,
+            limits: Limits::new(time),
+            stopped: AtomicBool::new(false),
+            counter: Arc::new(SearcherCount::new()),
+            nodes: NodeCounter::new(1),
+        }
+    }
+
+    pub fn set_threads(&mut self, threads: u32) {
+        self.nodes.resize(threads as usize);
+    }
+
+    pub fn init_search(&mut self, options: &TeiOptions, start_time: Instant, limits: Limits, threads: u32) {
+        self.options = *options;
+        self.start_time = start_time;
+        self.limits = limits;
+        self.stopped.store(false, Ordering::Relaxed);
+        self.counter.start(threads);
+        self.nodes.reset();
+    }
+
+    pub fn get_counter(&self) -> Arc<SearcherCount> {
+        self.counter.clone()
+    }
+
+    pub fn is_searching(&self) -> bool {
+        let _completion = self.counter.completion.lock().unwrap();
+        self.counter.count.load(Ordering::Acquire) > 0
+    }
+
+    fn check_stop_soft(
+        &self,
+        total_nodes: usize,
+        best_child_visits: usize,
+        total_visits: usize,
+        score_gap: f32,
+    ) -> bool {
+        if self
+            .limits
+            .should_stop_soft(total_nodes, best_child_visits, total_visits, score_gap)
+        {
+            self.stopped.store(true, Ordering::Relaxed);
+            return true;
+        }
+
+        false
+    }
+
+    fn check_stop_hard(&self, nodes: usize) -> bool {
+        if self.limits.should_stop_hard(nodes) {
+            self.stopped.store(true, Ordering::Relaxed);
+            return true;
+        }
+
+        false
+    }
+
+    #[must_use]
+    pub fn total_nodes(&self) -> usize {
+        self.nodes.total()
+    }
+
+    #[must_use]
+    pub fn elapsed(&self) -> f64 {
+        self.start_time.elapsed().as_secs_f64()
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn has_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum ThreadCommand {
+    Ping,
+    StartSearch(Arc<SharedContext>, SearchContext),
+    SetTreeSize(usize),
+    Clear,
+    Quit,
+}
+
+pub struct Searcher {
+    shared_ctx: Arc<SharedContext>,
+    threads: Vec<JoinHandle<()>>,
+    sender: Sender<ThreadCommand>,
+    tree_size_mib: usize,
+}
+
+impl Searcher {
+    pub fn new(tree_size_mib: usize) -> Self {
+        let shared_ctx = Arc::new(SharedContext::new());
+
+        let (mut sender, mut receiver) = channel(1);
+
+        let thread = thread::spawn({
+            let receiver = receiver.next().unwrap();
+            move || {
+                if std::panic::catch_unwind(move || {
+                    Self::run_thread(tree_size_mib, receiver);
+                })
+                .is_err()
+                {
+                    std::process::exit(-1);
+                }
+            }
+        });
+
+        sender.send(ThreadCommand::Ping);
+
+        Self {
+            shared_ctx,
+            threads: vec![thread],
+            sender,
+            tree_size_mib,
+        }
+    }
+
+    fn run_thread(tree_size_mib: usize, mut receiver: Receiver<ThreadCommand>) {
+        let mut thread = SearchThread::new(tree_size_mib);
+        loop {
+            match receiver.recv(|cmd| cmd.clone()) {
+                ThreadCommand::Ping => {}
+                ThreadCommand::StartSearch(shared, ctx) => thread.start_search(shared, &ctx),
+                ThreadCommand::SetTreeSize(size_mib) => thread.set_tree_size(size_mib),
+                ThreadCommand::Clear => thread.reset(),
+                ThreadCommand::Quit => break,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_search(
+        &mut self,
+        pos: &Position,
+        new_key_history: &[u64],
+        start_time: Instant,
+        limits: Limits,
+        max_depth: i32,
+        moves_to_search: &[Move],
+        moves_to_exclude: &HashSet<Move>,
+        options: &TeiOptions,
+    ) {
+        let threads = self.threads.len() as u32;
+        self.modify_shared_ctx(|ctx| {
+            ctx.init_search(options, start_time, limits, threads);
+        });
+
+        let mut root_moves = MoveList::new();
+        get_root_moves(&mut root_moves, pos, moves_to_search, moves_to_exclude);
+        let multipv = options.multipv.min(root_moves.len());
+
+        let ctx = SearchContext::new(
+            max_depth,
+            multipv,
+            *pos,
+            Arc::new(root_moves),
+            Arc::new(new_key_history.to_vec()),
+        );
+
+        self.sender
+            .send(ThreadCommand::StartSearch(self.shared_ctx.clone(), ctx));
+    }
+
+    pub fn stop(&mut self) {
+        self.shared_ctx.stop();
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.shared_ctx.is_searching()
+    }
+
+    pub fn wait(&self) {
+        self.shared_ctx.get_counter().wait();
+    }
+
+    fn modify_shared_ctx<F>(&mut self, func: F)
+    where
+        F: Fn(&mut SharedContext),
+    {
+        debug_assert!(!self.is_searching());
+        let ctx =
+            Arc::get_mut(&mut self.shared_ctx).expect("shared search context still referenced by a search thread");
+        func(ctx);
+    }
+
+    #[must_use]
+    pub fn total_nodes(&self) -> usize {
+        self.shared_ctx.total_nodes()
+    }
+
+    fn kill_threads(&mut self) {
+        self.stop();
+        if !self.threads.is_empty() {
+            self.sender.send(ThreadCommand::Quit);
+            self.threads.drain(..).for_each(|thread| thread.join().unwrap());
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sender.send(ThreadCommand::Clear);
+    }
+
+    pub fn set_tree_size(&mut self, size_mib: usize) {
+        self.tree_size_mib = size_mib;
+        self.sender.send(ThreadCommand::SetTreeSize(size_mib));
+    }
+}
+
+impl Drop for Searcher {
+    fn drop(&mut self) {
+        self.kill_threads();
+    }
+}
+
+fn get_root_moves(
+    moves: &mut MoveList,
+    root_pos: &Position,
+    moves_to_search: &[Move],
+    moves_to_exclude: &HashSet<Move>,
+) {
+    if !moves_to_search.is_empty() {
+        print!("info string searchmoves:");
+        for &mv in moves_to_search {
+            assert!(root_pos.is_legal(mv));
+            print!(" {}", mv);
+        }
+        println!();
+
+        moves.try_extend_from_slice(moves_to_search).unwrap();
+    } else {
+        generate_moves(moves, root_pos);
+    }
+
+    if !moves_to_exclude.is_empty() {
+        print!("info string excludemoves:");
+        moves.retain(|mv| {
+            let keep = !moves_to_exclude.contains(mv);
+            if !keep {
+                print!(" {}", *mv);
+            }
+            keep
+        });
+        println!();
+    }
 }
