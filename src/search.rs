@@ -444,7 +444,12 @@ impl SearchThread {
                 self.pos.apply_move(self.tree.node(curr).mv.unwrap());
             }
 
-            if self.tree.node(curr).is_terminal() {
+            if self.tree.node(curr).is_terminal()
+                || match self.tree.node(curr).state {
+                    Some(GameState::Win(_) | GameState::Loss(_)) if !curr.is_root() => true,
+                    _ => false,
+                }
+            {
                 break;
             }
 
@@ -498,14 +503,16 @@ impl SearchThread {
             for child_idx in node.children() {
                 let child = self.tree.node(child_idx);
 
-                if let Some(GameState::Win(plies)) = child.state {
+                let loss = if let Some(GameState::Win(plies)) = child.state {
                     longest_loss = longest_loss.max(plies);
+                    1e3
                 } else {
                     proven_loss = false;
-                }
+                    0.0
+                };
 
                 let q = if child.visits == 0 { fpu } else { 1.0 - child.q() };
-                let puct = q + e * child.policy / (1 + child.visits) as f32;
+                let puct = q + e * child.policy / (1 + child.visits) as f32 - loss;
 
                 if puct > best_child_puct {
                     best_child = child_idx;
